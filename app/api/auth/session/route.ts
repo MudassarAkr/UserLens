@@ -3,15 +3,38 @@ import { getFirebaseAdminAuth } from '@/lib/firebase/admin';
 
 const sessionCookieName = 'firebase_id_token';
 
+function clearSessionResponse() {
+  const response = NextResponse.json({ ok: true });
+  response.cookies.set(sessionCookieName, '', {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax',
+    path: '/',
+    maxAge: 0,
+  });
+  response.headers.set('Cache-Control', 'no-store');
+  return response;
+}
+
 export async function POST(request: NextRequest) {
-  let idToken: unknown;
+  let payload: unknown;
 
   try {
-    ({ idToken } = (await request.json()) as { idToken?: unknown });
+    payload = await request.json();
   } catch {
     return NextResponse.json({ error: 'Invalid request body.' }, { status: 400 });
   }
 
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return NextResponse.json({ error: 'Invalid request body.' }, { status: 400 });
+  }
+
+  const body = payload as Record<string, unknown>;
+  if (body.action === 'clear') {
+    return clearSessionResponse();
+  }
+
+  const idToken = body.idToken;
   if (typeof idToken !== 'string' || idToken.length > 10_000) {
     return NextResponse.json({ error: 'A valid Firebase ID token is required.' }, { status: 400 });
   }
@@ -57,14 +80,5 @@ export async function POST(request: NextRequest) {
 }
 
 export async function DELETE() {
-  const response = NextResponse.json({ ok: true });
-  response.cookies.set(sessionCookieName, '', {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
-    sameSite: 'lax',
-    path: '/',
-    maxAge: 0,
-  });
-  response.headers.set('Cache-Control', 'no-store');
-  return response;
+  return clearSessionResponse();
 }

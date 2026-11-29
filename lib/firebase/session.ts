@@ -32,8 +32,13 @@ export async function syncFirebaseSession(user: User) {
 }
 
 export async function clearFirebaseSession() {
-  const response = await fetch('/api/auth/session', { method: 'DELETE' });
+  const response = await fetch('/api/auth/session', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'clear' }),
+  });
   if (!response.ok) {
-    throw new Error('Unable to clear the server sign-in session.');
+    const body = (await response.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error || `Unable to clear the server sign-in session (HTTP ${response.status}).`);
   }
 }

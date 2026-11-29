@@ -21,11 +21,15 @@ export function AuthSessionProvider({ children }: { children: React.ReactNode })
     void Promise.resolve()
       .then(() => {
         if (active) {
+          let hasInitialAuthState = false;
           unsubscribe = onIdTokenChanged(getFirebaseAuth(), async (user) => {
             try {
+              const isInitialAuthState = !hasInitialAuthState;
+              hasInitialAuthState = true;
+
               if (user) {
                 await syncFirebaseSession(user);
-              } else {
+              } else if (!isInitialAuthState) {
                 await clearFirebaseSession();
               }
               if (active) setSessionError(null);
