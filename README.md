@@ -110,7 +110,7 @@ Make sure you have the following installed:
 
 3. **Set up environment variables**
    ```powershell
-   Copy-Item .env.example .env.local
+   if (-not (Test-Path .env.local)) { Copy-Item .env.example .env.local }
    ```
 4. Create a Supabase project and set `NEXT_PUBLIC_SUPABASE_URL` and
    `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` in `.env.local`. Do not put a
