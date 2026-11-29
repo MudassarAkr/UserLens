@@ -1,6 +1,8 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { getFirebaseAdminAuth } from '@/lib/firebase/admin';
 
+export const runtime = 'nodejs';
+
 const sessionCookieName = 'firebase_id_token';
 
 function clearSessionResponse() {
