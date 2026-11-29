@@ -1,11 +1,22 @@
 'use client';
 
 import { zodResolver } from '@hookform/resolvers/zod';
+import {
+  createUserWithEmailAndPassword,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+} from 'firebase/auth';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { z } from 'zod';
+import { getFirebaseAuth, createGoogleProvider } from '@/lib/firebase/client';
+import { clearFirebaseSession, syncFirebaseSession } from '@/lib/firebase/session';
 import { createClient } from '@/lib/supabase/client';
 import type { AppRole } from '@/lib/supabase/database.types';
 
@@ -32,18 +43,9 @@ const emailSchema = z.object({
   email: z.string().trim().email('Enter a valid email address.'),
 });
 
-const resetPasswordSchema = z.object({
-  password: passwordSchema,
-  confirmPassword: z.string(),
-}).refine((values) => values.password === values.confirmPassword, {
-  path: ['confirmPassword'],
-  message: 'Passwords do not match.',
-});
-
 type SignupValues = z.infer<typeof signupSchema>;
 type LoginValues = z.infer<typeof loginSchema>;
 type EmailValues = z.infer<typeof emailSchema>;
-type ResetPasswordValues = z.infer<typeof resetPasswordSchema>;
 
 const inputClass =
   'w-full rounded-xl border border-[#dedee7] bg-white px-4 py-3 text-sm text-[#202129] outline-none transition focus:border-[#4B086D] focus:ring-2 focus:ring-[#4B086D]/15';
@@ -93,12 +95,90 @@ function FormAlert({ children, success = false }: { children: string; success?: 
   );
 }
 
+function GoogleAuthButton({
+  action,
+  loading,
+  disabled,
+  onClick,
+}: {
+  action: 'Sign in' | 'Sign up';
+  loading: boolean;
+  disabled: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className="flex w-full items-center justify-center gap-3 rounded-full border border-[#dedee7] bg-white px-5 py-3 text-sm font-semibold text-[#383740] transition hover:bg-[#faf9fc] disabled:cursor-not-allowed disabled:opacity-60"
+      onClick={onClick}
+      disabled={disabled}
+      aria-busy={loading}
+    >
+      {!loading && (
+        <svg aria-hidden="true" viewBox="0 0 48 48" className="h-5 w-5">
+          <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5Z" />
+          <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.73 7.18l7.66 5.95c4.47-4.13 7.11-10.22 7.11-17.6Z" />
+          <path fill="#FBBC05" d="M10.53 28.59a14.4 14.4 0 0 1 0-9.18l-7.98-6.19a23.9 23.9 0 0 0 0 21.56l7.98-6.19Z" />
+          <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.9-5.8l-7.66-5.95c-2.13 1.43-4.86 2.28-8.24 2.28-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48Z" />
+        </svg>
+      )}
+      {loading ? 'Connecting to Google…' : `${action} with Google`}
+    </button>
+  );
+}
+
+async function getProfile(userId: string) {
+  const { data, error } = await createClient()
+    .from('profiles')
+    .select('id, full_name, role, country, bio, onboarding_completed, created_at, updated_at')
+    .eq('id', userId)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(`Unable to load your profile: ${error.message}`);
+  }
+  return data;
+}
+
+async function createProfile(userId: string, fullName: string, role: AppRole) {
+  const user = getFirebaseAuth().currentUser;
+  if (!user || user.uid !== userId) {
+    throw new Error('Your Firebase sign-in session is no longer active. Please sign in again.');
+  }
+  await syncFirebaseSession(user);
+  const { error } = await createClient().rpc('create_user_profile', {
+    p_full_name: fullName,
+    p_role: role,
+  });
+  if (error) {
+    throw new Error(`Unable to create your profile: ${error.message}`);
+  }
+  return userId;
+}
+
+async function routeSignedInUser(
+  userId: string,
+  router: ReturnType<typeof useRouter>,
+) {
+  const profile = await getProfile(userId);
+  router.replace(profile ? '/dashboard' : '/choose-role');
+  router.refresh();
+}
+
+async function signOutAndClearSession() {
+  await signOut(getFirebaseAuth());
+  await clearFirebaseSession();
+}
+
 export function SignupForm({ defaultRole }: { defaultRole: AppRole }) {
+  const router = useRouter();
   const [formError, setFormError] = useState('');
   const [emailSent, setEmailSent] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
   const {
     register,
     handleSubmit,
+    getValues,
     formState: { errors, isSubmitting },
   } = useForm<SignupValues>({
     resolver: zodResolver(signupSchema),
@@ -108,35 +188,49 @@ export function SignupForm({ defaultRole }: { defaultRole: AppRole }) {
   const onSubmit = handleSubmit(async ({ fullName, email, password, role }) => {
     setFormError('');
     try {
-      const supabase = createClient();
-      const { error } = await supabase.auth.signUp({
-        email,
-        password,
-        options: {
-          data: { full_name: fullName, role },
-          emailRedirectTo: `${window.location.origin}/auth/callback?next=/onboarding`,
-        },
+      const auth = getFirebaseAuth();
+      const { user } = await createUserWithEmailAndPassword(auth, email, password);
+      await updateProfile(user, { displayName: fullName });
+      await syncFirebaseSession(user);
+      await createProfile(user.uid, fullName, role);
+      await sendEmailVerification(user, {
+        url: `${window.location.origin}/verify-email`,
+        handleCodeInApp: false,
       });
-
-      if (error) {
-        setFormError(error.message);
-        return;
-      }
-
+      await signOutAndClearSession();
       setEmailSent(true);
     } catch (error) {
       setFormError(error instanceof Error ? error.message : 'Unable to create your account.');
     }
   });
 
+  async function signUpWithGoogle() {
+    setFormError('');
+    setGoogleLoading(true);
+    try {
+      const { user } = await signInWithPopup(getFirebaseAuth(), createGoogleProvider());
+      await syncFirebaseSession(user);
+      const profile = await getProfile(user.uid);
+      if (!profile) {
+        await createProfile(user.uid, user.displayName || user.email || 'User', getValues('role'));
+      }
+      router.replace('/dashboard');
+      router.refresh();
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : 'Unable to continue with Google.');
+    } finally {
+      setGoogleLoading(false);
+    }
+  }
+
   if (emailSent) {
     return (
       <AuthShell
         title="Check your email"
-        description="We sent you a verification link. Confirm your email to continue setting up your account."
+        description="We sent you a Firebase verification link. Verify your email before signing in."
       >
         <p className="rounded-xl bg-indigo-50 px-4 py-3 text-sm text-indigo-900">
-          Once your email is verified, you can complete your profile and access your dashboard.
+          Once verified, return here and sign in to complete your profile.
         </p>
         <Link href="/login" className="mt-6 inline-block text-sm font-semibold text-[#4B086D]">
           Return to sign in
@@ -147,7 +241,7 @@ export function SignupForm({ defaultRole }: { defaultRole: AppRole }) {
 
   return (
     <AuthShell title="Create your account" description="Join UserLens as an app owner or tester.">
-      <form onSubmit={onSubmit} className="space-y-4">
+      <div className="space-y-4">
         {formError && <FormAlert>{formError}</FormAlert>}
         <fieldset>
           <legend className="mb-2 text-sm font-medium text-[#383740]">I want to</legend>
@@ -164,38 +258,46 @@ export function SignupForm({ defaultRole }: { defaultRole: AppRole }) {
           </div>
           <FieldError>{errors.role?.message}</FieldError>
         </fieldset>
-        <label className="block text-sm font-medium text-[#383740]">
-          Full name
-          <input autoComplete="name" className={`${inputClass} mt-1.5`} {...register('fullName')} />
-          <FieldError>{errors.fullName?.message}</FieldError>
-        </label>
-        <label className="block text-sm font-medium text-[#383740]">
-          Email
-          <input
-            type="email"
-            autoComplete="email"
-            className={`${inputClass} mt-1.5`}
-            {...register('email')}
-          />
-          <FieldError>{errors.email?.message}</FieldError>
-        </label>
-        <label className="block text-sm font-medium text-[#383740]">
-          Password
-          <input
-            type="password"
-            autoComplete="new-password"
-            className={`${inputClass} mt-1.5`}
-            {...register('password')}
-          />
-          <FieldError>{errors.password?.message}</FieldError>
-          <span className="mt-1 block text-xs font-normal text-[#777781]">
-            At least 12 characters, with uppercase, lowercase, and a number.
-          </span>
-        </label>
-        <button type="submit" className={buttonClass} disabled={isSubmitting}>
-          {isSubmitting ? 'Creating account…' : 'Create account'}
-        </button>
-      </form>
+        <GoogleAuthButton
+          action="Sign up"
+          loading={googleLoading}
+          disabled={googleLoading || isSubmitting}
+          onClick={signUpWithGoogle}
+        />
+        <div className="flex items-center gap-3 text-xs text-[#8a8991]">
+          <span className="h-px flex-1 bg-[#e6e4ea]" />
+          or sign up with email
+          <span className="h-px flex-1 bg-[#e6e4ea]" />
+        </div>
+        <form onSubmit={onSubmit} className="space-y-4">
+          <label className="block text-sm font-medium text-[#383740]">
+            Full name
+            <input autoComplete="name" className={`${inputClass} mt-1.5`} {...register('fullName')} />
+            <FieldError>{errors.fullName?.message}</FieldError>
+          </label>
+          <label className="block text-sm font-medium text-[#383740]">
+            Email
+            <input type="email" autoComplete="email" className={`${inputClass} mt-1.5`} {...register('email')} />
+            <FieldError>{errors.email?.message}</FieldError>
+          </label>
+          <label className="block text-sm font-medium text-[#383740]">
+            Password
+            <input
+              type="password"
+              autoComplete="new-password"
+              className={`${inputClass} mt-1.5`}
+              {...register('password')}
+            />
+            <FieldError>{errors.password?.message}</FieldError>
+            <span className="mt-1 block text-xs font-normal text-[#777781]">
+              At least 12 characters, with uppercase, lowercase, and a number.
+            </span>
+          </label>
+          <button type="submit" className={buttonClass} disabled={isSubmitting || googleLoading}>
+            {isSubmitting ? 'Creating account…' : 'Create account'}
+          </button>
+        </form>
+      </div>
       <p className="mt-6 text-center text-sm text-[#70717b]">
         Already have an account?{' '}
         <Link href="/login" className="font-semibold text-[#4B086D]">
@@ -209,56 +311,125 @@ export function SignupForm({ defaultRole }: { defaultRole: AppRole }) {
 export function LoginForm() {
   const router = useRouter();
   const [formError, setFormError] = useState('');
+  const [statusMessage, setStatusMessage] = useState('');
+  const [googleLoading, setGoogleLoading] = useState(false);
   const {
     register,
     handleSubmit,
     formState: { errors, isSubmitting },
   } = useForm<LoginValues>({ resolver: zodResolver(loginSchema) });
 
+  useEffect(() => {
+    let active = true;
+    try {
+      const auth = getFirebaseAuth();
+      void auth.authStateReady().then(async () => {
+        const user = auth.currentUser;
+        if (!active || !user?.emailVerified) {
+          return;
+        }
+
+        try {
+          await syncFirebaseSession(user);
+          if (active) {
+            await routeSignedInUser(user.uid, router);
+          }
+        } catch (error) {
+          if (active) {
+            setFormError(error instanceof Error ? error.message : 'Unable to restore your sign-in session.');
+          }
+        }
+      });
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : 'Firebase is not configured.');
+    }
+
+    return () => {
+      active = false;
+    };
+  }, [router]);
+
   const onSubmit = handleSubmit(async ({ email, password }) => {
     setFormError('');
+    setStatusMessage('');
     try {
-      const supabase = createClient();
-      const { error } = await supabase.auth.signInWithPassword({ email, password });
-      if (error) {
-        setFormError(error.message);
+      const auth = getFirebaseAuth();
+      const { user } = await signInWithEmailAndPassword(auth, email, password);
+      if (!user.emailVerified) {
+        await sendEmailVerification(user, {
+          url: `${window.location.origin}/verify-email`,
+          handleCodeInApp: false,
+        });
+        await signOutAndClearSession();
+        setStatusMessage('Please verify your email. We sent you a new verification link.');
         return;
       }
-      router.replace('/dashboard');
-      router.refresh();
+      await syncFirebaseSession(user);
+      await routeSignedInUser(user.uid, router);
     } catch (error) {
       setFormError(error instanceof Error ? error.message : 'Unable to sign in.');
     }
   });
 
+  async function signInWithGoogle() {
+    setFormError('');
+    setGoogleLoading(true);
+    try {
+      const { user } = await signInWithPopup(getFirebaseAuth(), createGoogleProvider());
+      if (!user.emailVerified) {
+        throw new Error('Your Google email must be verified before continuing.');
+      }
+      await syncFirebaseSession(user);
+      await routeSignedInUser(user.uid, router);
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : 'Unable to sign in with Google.');
+    } finally {
+      setGoogleLoading(false);
+    }
+  }
+
   return (
     <AuthShell title="Welcome back" description="Sign in to continue to your UserLens dashboard.">
-      <form onSubmit={onSubmit} className="space-y-4">
+      <div className="space-y-4">
         {formError && <FormAlert>{formError}</FormAlert>}
-        <label className="block text-sm font-medium text-[#383740]">
-          Email
-          <input type="email" autoComplete="email" className={`${inputClass} mt-1.5`} {...register('email')} />
-          <FieldError>{errors.email?.message}</FieldError>
-        </label>
-        <label className="block text-sm font-medium text-[#383740]">
-          Password
-          <input
-            type="password"
-            autoComplete="current-password"
-            className={`${inputClass} mt-1.5`}
-            {...register('password')}
-          />
-          <FieldError>{errors.password?.message}</FieldError>
-        </label>
-        <div className="text-right">
-          <Link href="/forgot-password" className="text-sm font-medium text-[#4B086D]">
-            Forgot password?
-          </Link>
+        {statusMessage && <FormAlert success>{statusMessage}</FormAlert>}
+        <GoogleAuthButton
+          action="Sign in"
+          loading={googleLoading}
+          disabled={googleLoading || isSubmitting}
+          onClick={signInWithGoogle}
+        />
+        <div className="flex items-center gap-3 text-xs text-[#8a8991]">
+          <span className="h-px flex-1 bg-[#e6e4ea]" />
+          or sign in with email
+          <span className="h-px flex-1 bg-[#e6e4ea]" />
         </div>
-        <button type="submit" className={buttonClass} disabled={isSubmitting}>
-          {isSubmitting ? 'Signing in…' : 'Sign in'}
-        </button>
-      </form>
+        <form onSubmit={onSubmit} className="space-y-4">
+          <label className="block text-sm font-medium text-[#383740]">
+            Email
+            <input type="email" autoComplete="email" className={`${inputClass} mt-1.5`} {...register('email')} />
+            <FieldError>{errors.email?.message}</FieldError>
+          </label>
+          <label className="block text-sm font-medium text-[#383740]">
+            Password
+            <input
+              type="password"
+              autoComplete="current-password"
+              className={`${inputClass} mt-1.5`}
+              {...register('password')}
+            />
+            <FieldError>{errors.password?.message}</FieldError>
+          </label>
+          <div className="text-right">
+            <Link href="/forgot-password" className="text-sm font-medium text-[#4B086D]">
+              Forgot password?
+            </Link>
+          </div>
+          <button type="submit" className={buttonClass} disabled={isSubmitting || googleLoading}>
+            {isSubmitting ? 'Signing in…' : 'Sign in'}
+          </button>
+        </form>
+      </div>
       <p className="mt-6 text-center text-sm text-[#70717b]">
         New to UserLens?{' '}
         <Link href="/signup" className="font-semibold text-[#4B086D]">
@@ -281,14 +452,10 @@ export function ForgotPasswordForm() {
   const onSubmit = handleSubmit(async ({ email }) => {
     setFormError('');
     try {
-      const supabase = createClient();
-      const { error } = await supabase.auth.resetPasswordForEmail(email, {
-        redirectTo: `${window.location.origin}/auth/callback?next=/reset-password`,
+      await sendPasswordResetEmail(getFirebaseAuth(), email, {
+        url: `${window.location.origin}/login?passwordReset=1`,
+        handleCodeInApp: false,
       });
-      if (error) {
-        setFormError(error.message);
-        return;
-      }
       setEmailSent(true);
     } catch (error) {
       setFormError(error instanceof Error ? error.message : 'Unable to request a password reset.');
@@ -296,9 +463,9 @@ export function ForgotPasswordForm() {
   });
 
   return (
-    <AuthShell title="Reset your password" description="We’ll send a password reset link to your email.">
+    <AuthShell title="Reset your password" description="We’ll send a Firebase password reset link to your email.">
       {emailSent ? (
-        <FormAlert success> If an account exists for that email, a reset link is on its way.</FormAlert>
+        <FormAlert success>If an account exists for that email, a reset link is on its way.</FormAlert>
       ) : (
         <form onSubmit={onSubmit} className="space-y-4">
           {formError && <FormAlert>{formError}</FormAlert>}
@@ -321,74 +488,11 @@ export function ForgotPasswordForm() {
   );
 }
 
-export function ResetPasswordForm() {
-  const router = useRouter();
-  const [formError, setFormError] = useState('');
-  const [complete, setComplete] = useState(false);
-  const {
-    register,
-    handleSubmit,
-    formState: { errors, isSubmitting },
-  } = useForm<ResetPasswordValues>({ resolver: zodResolver(resetPasswordSchema) });
-
-  const onSubmit = handleSubmit(async ({ password }) => {
-    setFormError('');
-    try {
-      const supabase = createClient();
-      const { error } = await supabase.auth.updateUser({ password });
-      if (error) {
-        setFormError(error.message);
-        return;
-      }
-      setComplete(true);
-      router.replace('/dashboard');
-      router.refresh();
-    } catch (error) {
-      setFormError(error instanceof Error ? error.message : 'Unable to update your password.');
-    }
-  });
-
-  return (
-    <AuthShell title="Choose a new password" description="Create a secure password for your account.">
-      {complete ? (
-        <FormAlert success>Your password has been updated.</FormAlert>
-      ) : (
-        <form onSubmit={onSubmit} className="space-y-4">
-          {formError && <FormAlert>{formError}</FormAlert>}
-          <label className="block text-sm font-medium text-[#383740]">
-            New password
-            <input
-              type="password"
-              autoComplete="new-password"
-              className={`${inputClass} mt-1.5`}
-              {...register('password')}
-            />
-            <FieldError>{errors.password?.message}</FieldError>
-          </label>
-          <label className="block text-sm font-medium text-[#383740]">
-            Confirm password
-            <input
-              type="password"
-              autoComplete="new-password"
-              className={`${inputClass} mt-1.5`}
-              {...register('confirmPassword')}
-            />
-            <FieldError>{errors.confirmPassword?.message}</FieldError>
-          </label>
-          <button type="submit" className={buttonClass} disabled={isSubmitting}>
-            {isSubmitting ? 'Updating…' : 'Update password'}
-          </button>
-        </form>
-      )}
-    </AuthShell>
-  );
-}
-
 export function VerifyEmailNotice() {
   return (
     <AuthShell
       title="Verify your email"
-      description="Open the verification link we sent you before signing in. The link may expire, so request a new one if needed."
+      description="Open the verification link sent by Firebase. Once verified, return here and sign in."
     >
       <Link href="/login" className="block text-center text-sm font-semibold text-[#4B086D]">
         Continue to sign in
@@ -397,26 +501,74 @@ export function VerifyEmailNotice() {
   );
 }
 
+export function ChooseRoleForm({ fullName }: { fullName: string }) {
+  const router = useRouter();
+  const [role, setRole] = useState<AppRole>('tester');
+  const [formError, setFormError] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  async function submitRole(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setFormError('');
+    setIsSubmitting(true);
+    try {
+      const user = getFirebaseAuth().currentUser;
+      if (!user || !user.emailVerified) {
+        throw new Error('Sign in with a verified account to choose your role.');
+      }
+      await createProfile(user.uid, fullName, role);
+      router.replace('/onboarding');
+      router.refresh();
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : 'Unable to create your profile.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
+
+  return (
+    <AuthShell title="Choose your role" description="Select how you’ll use UserLens. This choice can’t be changed later.">
+      <form onSubmit={submitRole} className="space-y-4">
+        {formError && <FormAlert>{formError}</FormAlert>}
+        <label className="block text-sm font-medium text-[#383740]">
+          I want to
+          <select
+            className={`${inputClass} mt-1.5`}
+            value={role}
+            onChange={(event) => setRole(event.target.value as AppRole)}
+          >
+            <option value="tester">Test apps</option>
+            <option value="owner">List an app</option>
+          </select>
+        </label>
+        <button type="submit" className={buttonClass} disabled={isSubmitting}>
+          {isSubmitting ? 'Saving…' : 'Continue'}
+        </button>
+      </form>
+    </AuthShell>
+  );
+}
+
 export function SignOutButton() {
   const router = useRouter();
   const [formError, setFormError] = useState('');
 
-  async function signOut() {
+  async function handleSignOut() {
     setFormError('');
-    const { error } = await createClient().auth.signOut();
-    if (error) {
-      setFormError(error.message);
-      return;
+    try {
+      await signOutAndClearSession();
+      router.replace('/');
+      router.refresh();
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : 'Unable to sign out.');
     }
-    router.replace('/');
-    router.refresh();
   }
 
   return (
     <div>
       <button
         type="button"
-        onClick={signOut}
+        onClick={handleSignOut}
         className="rounded-full border border-[#d9d7e0] px-5 py-2 text-sm font-semibold text-[#383740] hover:bg-white"
       >
         Sign out

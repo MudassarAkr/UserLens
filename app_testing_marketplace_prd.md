@@ -6,7 +6,7 @@
 **Status:** Updated MVP specification\
 **Product type:** Web application\
 **Primary users:** App owners and testers\
-**Authentication:** Supabase Auth\
+**Authentication:** Firebase Authentication\
 **Database:** Supabase PostgreSQL\
 **File storage:** Supabase Storage\
 **Frontend:** Next.js with TypeScript
@@ -195,8 +195,8 @@ Users cannot register themselves as administrators.
 ### 4.1 Registration flow
 
 1.  User selects Sign Up, Become a Tester, or List Your App.
-2.  User provides their name, email, password, and account role.
-3.  Supabase Auth creates the authentication account.
+2.  User signs up with email/password or Google and selects their account role.
+3.  Firebase Authentication creates the authentication account.
 4.  The user receives an email verification link.
 5.  After verification, the user completes role-specific onboarding.
 6.  The application creates or updates the user's profile.
@@ -261,7 +261,7 @@ action to create an assignment.
 
 ### 5.1 Authentication provider
 
-Supabase Auth will manage user identity and authentication.
+Firebase Authentication will manage user identity and authentication.
 
 The MVP will use:
 
@@ -269,9 +269,8 @@ The MVP will use:
 -   Email verification.
 -   Login and logout.
 -   Password recovery.
+-   Google sign-in.
 -   Session management.
-
-Google sign-in may be added later but is not required.
 
 ### 5.2 Authentication requirements
 
@@ -285,22 +284,23 @@ Google sign-in may be added later but is not required.
 
 ### 5.3 Authentication and profile separation
 
-Supabase Auth stores authentication information in its managed
-`auth.users` table.
+Firebase Authentication stores authentication identities and issues
+Firebase ID tokens.
 
 Application-specific information will be stored in a separate
 `public.profiles` table.
 
-The profile's primary key will reference the Supabase Auth user ID.
+The profile's text primary key will match the Firebase user ID.
 
-This allows the application to use Supabase Auth for identity while
-storing user roles, onboarding status, and profile information in
-PostgreSQL.
+This keeps user identity in Firebase while storing application roles,
+onboarding status, and profile information in PostgreSQL.
 
 ### 5.4 Session handling
 
-The Next.js application will use `@supabase/ssr` to manage
-authentication sessions across server and client components.
+The browser uses Firebase client authentication and sends Firebase ID
+tokens to Supabase for database access. The Next.js server verifies
+Firebase tokens with the Firebase Admin SDK and uses a secure,
+HttpOnly token cookie for protected server-rendered operations.
 
 Authentication state must be checked on the server for protected
 operations.
@@ -618,30 +618,30 @@ Admin access must be protected through server-side authorization.
   Language           TypeScript
   UI                 Tailwind CSS, shadcn/ui
   Forms              React Hook Form, Zod
-  Authentication     Supabase Auth
+  Authentication     Firebase Authentication
   Database           Supabase PostgreSQL
   Database access    Supabase JavaScript SDK
   File storage       Supabase Storage
-  Server-side auth   `@supabase/ssr`
+  Server-side auth   Firebase Admin SDK
   Deployment         Vercel
-
-Firebase will not be used in the MVP.
 
 ### 8.2 Architecture
 
-The Next.js application communicates with Supabase through the Supabase
-JavaScript SDK.
+Firebase Authentication provides email/password and Google identity.
+The Next.js application sends Firebase ID tokens to Supabase through the
+Supabase JavaScript SDK. Supabase is configured to trust the Firebase
+project as a third-party authentication provider.
 
 Supabase provides:
 
--   Authentication and session management.
 -   PostgreSQL database.
 -   Row Level Security.
 -   Private file storage.
 -   Database access for the application.
 
-Server-side operations will be used for sensitive actions such as
-selecting testers, changing roles, and reviewing submissions.
+Firebase Admin verifies server-side identities and manages trusted
+Firebase custom claims. Supabase policies use the Firebase UID from the
+verified JWT to scope rows to the signed-in user.
 
 ### 8.3 Database access strategy
 
@@ -653,7 +653,8 @@ For most application operations:
 
 1.  The user performs an action in the Next.js interface.
 2.  The application sends the request to Supabase.
-3.  Supabase verifies the user's authentication token.
+3.  Supabase verifies the Firebase ID token against the configured
+    Firebase third-party integration.
 4.  PostgreSQL applies the relevant RLS policies.
 5.  The result is returned to the application.
 
@@ -676,10 +677,8 @@ uploads.
 
 ## 9. Database design
 
-The database will use PostgreSQL and UUID primary keys.
-
-Supabase's managed `auth.users` table will store authentication
-identities.
+The database will use PostgreSQL. Firebase Authentication stores
+authentication identities; profile IDs use Firebase's text UIDs.
 
 ### 9.1 Profiles
 
@@ -687,7 +686,7 @@ Stores shared user information.
 
   Field                  Description
   ---------------------- ----------------------------------
-  id                     UUID; references `auth.users.id`
+  id                     Text; Firebase Authentication user ID
   full_name              User's name
   role                   Owner or Tester
   country                User location
@@ -696,7 +695,7 @@ Stores shared user information.
   created_at             Registration timestamp
   updated_at             Last update timestamp
 
-The profile ID must match the Supabase Auth user ID.
+The profile ID must match the Firebase Authentication user ID.
 
 ### 9.2 Owner profiles
 
@@ -861,6 +860,9 @@ privileged role by editing a database request.
 
 -   The Supabase publishable key may be used in the frontend.
 -   The Supabase service-role key must never be exposed to the browser.
+-   Firebase Admin service-account credentials must remain server-side.
+-   Firebase ID tokens must include the `authenticated` role claim required
+    by Supabase RLS; only trusted server-side code may assign this claim.
 -   Private application credentials must not be stored in public
     assignment fields.
 -   Private file URLs must be protected.
@@ -915,7 +917,8 @@ privileged role by editing a database request.
 
 ### Authentication and onboarding
 
--   [ ] Users can register and log in through Supabase Auth.
+-   [ ] Users can register and log in through Firebase Authentication.
+-   [ ] Users can sign in with Google.
 -   [ ] Email verification works.
 -   [ ] Password recovery works.
 -   [ ] Users are redirected to the correct dashboard.
@@ -958,12 +961,12 @@ privileged role by editing a database request.
 
 ## 13. Implementation phases
 
-### Phase 1 --- Supabase setup and authentication
+### Phase 1 --- Firebase authentication and Supabase setup
 
 -   Create the Supabase project.
--   Configure authentication.
+-   Configure Firebase Authentication and Supabase third-party auth.
 -   Create the initial database tables.
--   Implement registration, login, and logout.
+-   Implement email/password and Google registration, login, and logout.
 -   Implement email verification and password recovery.
 -   Implement owner and tester onboarding.
 -   Configure RLS and protected routes.
@@ -1064,7 +1067,7 @@ workflow.
 The MVP will use:
 
 -   Next.js for the frontend.
--   Supabase Auth for authentication.
+-   Firebase Authentication for email/password and Google sign-in.
 -   Supabase PostgreSQL for application data.
 -   Supabase Storage for screenshots and evidence.
 -   Row Level Security for database access control.

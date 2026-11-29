@@ -75,8 +75,9 @@
 - **[Lucide React](https://lucide.dev/)** - Icon library
 
 ### Backend
-- **[Supabase](https://supabase.com/)** - PostgreSQL database, authentication, Row Level Security, and private storage
-- **`@supabase/ssr`** - Server-side session handling for Next.js
+- **[Firebase Authentication](https://firebase.google.com/products/auth)** - Email/password, email verification, password recovery, and Google sign-in
+- **[Supabase](https://supabase.com/)** - PostgreSQL database, third-party Firebase JWT validation, Row Level Security, and private storage
+- **Firebase Admin SDK** - Server-side token verification and authenticated session cookies
 
 ### Development Tools
 - **ESLint** - Code linting
@@ -91,7 +92,7 @@
 
 Make sure you have the following installed:
 
-- **Node.js** (v18 or higher)
+- **Node.js** (v20.9 or higher)
 - **npm** (v9 or higher) or **yarn** or **pnpm**
 - **Git**
 
@@ -112,18 +113,30 @@ Make sure you have the following installed:
    ```powershell
    if (-not (Test-Path .env.local)) { Copy-Item .env.example .env.local }
    ```
-4. Create a Supabase project and set `NEXT_PUBLIC_SUPABASE_URL` and
-   `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` in `.env.local`. Do not put a
-   Supabase service-role key in any `NEXT_PUBLIC_` variable.
-5. Apply the migration in `supabase/migrations/` using the Supabase SQL Editor
-   or Supabase CLI. In Supabase Auth settings, enable email confirmations and
-   add `http://localhost:3000/auth/callback` to the allowed redirect URLs.
-   Set the minimum password length to 12 and require lowercase, uppercase, and
-   numeric characters to match client-side validation.
+4. Configure Firebase Authentication. Add its web app values to `.env.local`
+   as `NEXT_PUBLIC_FIREBASE_API_KEY`, `NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN`,
+   `NEXT_PUBLIC_FIREBASE_PROJECT_ID`, and `NEXT_PUBLIC_FIREBASE_APP_ID`.
+   Enable Email/Password and Google providers and add your local and Vercel
+   hostnames to Firebase's authorized domains.
+5. Create a Firebase service account and configure
+   `FIREBASE_ADMIN_PROJECT_ID`, `FIREBASE_ADMIN_CLIENT_EMAIL`, and
+   `FIREBASE_ADMIN_PRIVATE_KEY` in `.env.local`. Keep the private key secret;
+   in environment variables, represent line breaks as `\n`.
+6. Configure Supabase third-party authentication to trust the Firebase project
+   ID. On a fresh database, apply both SQL migrations in
+   `supabase/migrations/` in filename order. If the original Phase 1 migration
+   was already applied, apply only `20261129000001_firebase_auth.sql`; it
+   converts profile IDs to Firebase UIDs and updates the RLS policies.
+7. Set `NEXT_PUBLIC_SUPABASE_URL` and
+   `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` in `.env.local`. Never expose a
+   Supabase service-role key in a `NEXT_PUBLIC_` variable.
 
-The app's authentication pages use Supabase Auth for email/password signup,
-email verification, login, and password recovery. A newly registered user
-selects either the Owner or Tester role; administrators cannot self-register.
+Authentication is handled by Firebase. Supabase remains the application
+database and validates Firebase ID tokens for RLS-protected queries. Users
+select either the Owner or Tester role; administrators cannot self-register.
+The app's first authenticated session uses Firebase Admin to add the
+`authenticated` custom claim required by Supabase RLS, then refreshes the ID
+token automatically.
 
 ### Running the Development Server
 

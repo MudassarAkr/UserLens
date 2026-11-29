@@ -82,6 +82,13 @@ export type Database = {
     };
     Views: Record<string, never>;
     Functions: {
+      create_user_profile: {
+        Args: {
+          p_full_name: string;
+          p_role: AppRole;
+        };
+        Returns: undefined;
+      };
       complete_owner_onboarding: {
         Args: {
           p_full_name: string;

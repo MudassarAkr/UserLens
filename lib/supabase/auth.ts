@@ -1,29 +1,29 @@
 import { redirect } from 'next/navigation';
-import { createClient } from './server';
+import { getFirebaseAdminAuth } from '@/lib/firebase/admin';
+import { getFirebaseSessionCookie, createClient } from './server';
 
 export async function requireUserProfile() {
-  const supabase = await createClient();
-  const {
-    data: { user },
-    error: userError,
-  } = await supabase.auth.getUser();
-
-  if (userError) {
-    throw new Error(`Unable to verify the current user: ${userError.message}`);
-  }
-
-  if (!user) {
+  const firebaseIdToken = await getFirebaseSessionCookie();
+  if (!firebaseIdToken) {
     redirect('/login');
   }
 
-  if (!user.email_confirmed_at) {
+  let user;
+  try {
+    user = await getFirebaseAdminAuth().verifyIdToken(firebaseIdToken, true);
+  } catch {
+    redirect('/login');
+  }
+
+  if (!user.email_verified) {
     redirect('/verify-email');
   }
 
+  const supabase = await createClient(firebaseIdToken);
   const { data: profile, error: profileError } = await supabase
     .from('profiles')
     .select('id, full_name, role, country, bio, onboarding_completed, created_at, updated_at')
-    .eq('id', user.id)
+    .eq('id', user.uid)
     .maybeSingle();
 
   if (profileError) {
@@ -31,8 +31,27 @@ export async function requireUserProfile() {
   }
 
   if (!profile) {
-    throw new Error('No application profile exists for the signed-in user.');
+    redirect('/choose-role');
   }
 
   return { user, profile };
+}
+
+export async function requireFirebaseUser() {
+  const firebaseIdToken = await getFirebaseSessionCookie();
+  if (!firebaseIdToken) {
+    redirect('/login');
+  }
+
+  let user;
+  try {
+    user = await getFirebaseAdminAuth().verifyIdToken(firebaseIdToken, true);
+  } catch {
+    redirect('/login');
+  }
+
+  if (!user.email_verified) {
+    redirect('/verify-email');
+  }
+  return user;
 }

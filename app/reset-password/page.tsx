@@ -1,5 +1,5 @@
-import { ResetPasswordForm } from '@/components/auth/AuthForms';
+import { redirect } from 'next/navigation';
 
 export default function ResetPasswordPage() {
-  return <ResetPasswordForm />;
+  redirect('/login?passwordReset=1');
 }
